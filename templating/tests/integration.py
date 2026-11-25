@@ -26,6 +26,11 @@ async def main():
     assert settings.MINIO_BUCKET.endswith("-test"), "Use an isolated *-test bucket"
     storage = get_storage()
     assert not list(storage.client.list_objects(settings.MINIO_BUCKET)) if storage.client.bucket_exists(settings.MINIO_BUCKET) else True
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as empty_client:
+        empty_feed = await empty_client.get("/api/smart_devices/feed")
+        assert empty_feed.status_code == 404 and not empty_feed.content
+        empty_page = await empty_client.get("/smart_devices/feed")
+        assert empty_page.status_code == 200 and "Нет опубликованных устройств" in empty_page.text
     async with async_session_maker() as db:
         assert await db.scalar(select(func.count(User.id))) == 0, "Test database must be empty"
         db.add_all([User(username="creator", password_hash=hash_password("Test password 123")), User(username="other")])
@@ -52,8 +57,16 @@ async def main():
                 assert response.content == b"", (path, response.text)
             if response.content and path.startswith("/api/smart_devices") and "/likes" not in path and status < 400:
                 body = response.json()
-                for card in body if isinstance(body, list) else [body]:
-                    assert set(card) == DEVICE_KEYS, (path, set(card))
+                keys = DEVICE_KEYS
+                if path.split("?")[0] == "/api/smart_devices" and method == "GET":
+                    assert set(body) == {"page", "limit", "total", "data"}
+                    cards = body["data"]
+                else:
+                    cards = [body]
+                    if path.startswith("/api/smart_devices/feed"):
+                        keys = keys | {"batch_id", "batch_number", "position", "batch_size"}
+                for card in cards:
+                    assert set(card) == keys, (path, set(card))
                     assert type(card["is_liked"]) is int
                     assert card["is_liked"] in (0, 1)
             checks += 1
@@ -62,7 +75,7 @@ async def main():
         schema = app.openapi()
         assert "status" not in schema["components"]["schemas"]["SmartDeviceOutput"]["properties"]
         assert "content" not in schema["paths"]["/api/smart_devices"]["post"]["responses"]["404"]
-        assert sum(len(v) for k,v in schema["paths"].items() if k.startswith('/api')) == 10
+        assert sum(len(v) for k,v in schema["paths"].items() if k.startswith('/api')) == 11
         for path in schema["paths"].values():
             for operation in path.values():
                 assert set(operation["responses"]) <= {"200", "201", "401", "403", "404", "503"}
@@ -70,10 +83,10 @@ async def main():
         assert "search" not in {p["name"] for p in schema["paths"]["/api/smart_devices"]["get"].get("parameters", [])}
         assert "image_url" not in SmartDevice.__table__.columns
         assert "video_url" not in SmartDevice.__table__.columns
-        cards = await call("GET", "/api/smart_devices")
+        cards = (await call("GET", "/api/smart_devices"))["data"]
         assert [d["id"] for d in cards] == [oid, fid]
         assert [d["is_owner"] for d in cards] == [1, 0]
-        assert [d["id"] for d in await call("GET", "/api/smart_devices?mean_max=2")] == [fid]
+        assert [d["id"] for d in (await call("GET", "/api/smart_devices?mean_max=2"))["data"]] == [fid]
         await call("GET", "/api/smart_devices?mean_max=-1", 404)
         await call("GET", "/api/smart_devices?mean_max=nan", 404)
         await call("GET", "/api/smart_devices/draft", 404)
@@ -92,9 +105,21 @@ async def main():
         await call("GET", "/api/missing", 404)
         await call("PATCH", "/api/smart_devices", 404)
         await call("POST", "/api/users", 404, content="{", headers={"Content-Type": "application/json"})
-        assert (await call("GET", "/api/smart_devices/feed"))["id"] == oid
-        assert (await call("GET", f"/api/smart_devices/feed?id={oid}&next=true"))["id"] == fid
-        assert (await call("GET", f"/api/smart_devices/feed?id={fid}&next=true"))["id"] == oid
+        first = await call("GET", "/api/smart_devices/feed")
+        second = await call("GET", f"/api/smart_devices/feed?id={first['id']}&next=true&batch={first['batch_id']}")
+        assert {first["id"], second["id"]} == {oid, fid}
+        assert (first["position"], second["position"]) == (1, 2)
+        rollover = await call("GET", f"/api/smart_devices/feed?id={second['id']}&next=true&batch={second['batch_id']}")
+        assert rollover["id"] in {oid, fid} and rollover["position"] == 1 and rollover["batch_number"] == 2
+        removed_from_feed = fid if rollover["id"] == oid else oid
+        async with async_session_maker.begin() as db:
+            (await db.get(SmartDevice, removed_from_feed)).status = "deleted"
+        try:
+            skipped = await call("GET", f"/api/smart_devices/feed?id={rollover['id']}&next=true&batch={rollover['batch_id']}")
+            assert skipped["id"] == rollover["id"] and skipped["batch_number"] == 3 and skipped["batch_size"] == 1
+        finally:
+            async with async_session_maker.begin() as db:
+                (await db.get(SmartDevice, removed_from_feed)).status = "published"
         await call("GET", "/api/smart_devices/feed?next=true", 404)
         for device_id in [hid, xid, 999999]:
             await call("GET", f"/api/smart_devices/feed?id={device_id}", 404)
@@ -157,7 +182,7 @@ async def main():
         await call("DELETE", f"/api/smart_devices/{did}", 404)
         await call("GET", f"/api/smart_devices/feed?id={did}", 404)
         await call("POST", f"/api/smart_devices/{did}/likes", 404, json={'value':1})
-        assert did not in [d['id'] for d in await call('GET','/api/smart_devices')]
+        assert did not in [d['id'] for d in (await call('GET','/api/smart_devices'))['data']]
         async with async_session_maker() as db:
             stored=await db.get(SmartDevice,did)
             assert stored.status=='deleted' and stored.completed_at and stored.image_key==created['image_key']

@@ -1,31 +1,32 @@
 """Четыре страницы используют ту же логику чтения, что JSON API."""
-from fastapi import APIRouter, Request, Query, HTTPException
+from fastapi import APIRouter, Request, HTTPException
 from fastapi.templating import Jinja2Templates
-from typing import Annotated
 from core.config import ROOT
-from api.smart_devices import DB, Current, OptionalCurrent, Storage, list_smart_devices, feed, draft
+from core.current_user import Sessions, SessionToken
+from api.smart_devices import (
+    BatchId, DB, Current, FeedId, Limit, MeanMax, OptionalCurrent, Page, Storage,
+    draft, read_catalogue, read_feed, set_feed_headers,
+)
 
 router = APIRouter(include_in_schema=False)
 templates = Jinja2Templates(directory=ROOT / "templates")
 
 @router.get("/smart_devices/grid")
 async def grid_page(request: Request, db: DB, current: OptionalCurrent, storage: Storage,
-    mean_max: Annotated[float | None, Query(ge=0, allow_inf_nan=False)] = None):
+                    mean_max: MeanMax = None, page: Page = 1, limit: Limit = 10):
+    catalogue = await read_catalogue(db, current, mean_max, page, limit)
     return templates.TemplateResponse(request=request, name="smart_devices_grid.html", context={
-        "cards": await list_smart_devices(db, current, storage, mean_max),
-        "mean_max": mean_max, "active": "grid", "media_url": storage.url})
+        "cards": catalogue.data, "page": page, "limit": limit, "last_page": (catalogue.total + limit - 1) // limit,
+        "mean_max": mean_max, "active": "grid", "media_url": storage.url}, headers={"Cache-Control": "no-store"})
 
 @router.get("/smart_devices/feed")
 async def feed_page(request: Request, db: DB, current: OptionalCurrent, storage: Storage,
-                    id: Annotated[int | None, Query(gt=0)] = None, next: bool = False):
-    try:
-        device = await feed(db, current, storage, id, next)
-    except HTTPException as exc:
-        if exc.status_code != 404 or id is not None:
-            raise
-        device = None
-    return templates.TemplateResponse(request=request, name="smart_devices_feed.html", context={
+                    sessions: Sessions, token: SessionToken, id: FeedId = None, next: bool = False, batch: BatchId = None):
+    device, guest_token = await read_feed(request, db, current, sessions, token, id, next, batch)
+    response = templates.TemplateResponse(request=request, name="smart_devices_feed.html", context={
         "device": device, "active": "feed", "media_url": storage.url})
+    set_feed_headers(response, guest_token)
+    return response
 
 @router.get("/smart_devices/add")
 async def add_page(request: Request, db: DB, current: Current, storage: Storage):

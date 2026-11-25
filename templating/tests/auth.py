@@ -95,7 +95,7 @@ async def main():
                 assert (await db.get(SmartDevice, did)).status == "published"
             for value in (None, "invalid", "A" * 43, token):
                 headers = {} if value is None else {"Cookie": f"{settings.SESSION_COOKIE_NAME}={value}"}
-                cards = (await request("GET", "/api/smart_devices", headers=headers)).json()
+                cards = (await request("GET", "/api/smart_devices", headers=headers)).json()["data"]
                 assert [d["id"] for d in cards] == [did]
                 assert cards[0]["is_owner"] == int(value == token)
             broken = AsyncMock()

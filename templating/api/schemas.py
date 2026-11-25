@@ -54,3 +54,16 @@ class SmartDeviceOutput(BaseModel):
     is_liked: Literal[0, 1] = 0
     likes_count: int = 0
 
+class SmartDevicePage(BaseModel):
+    total: int
+    page: int
+    limit: int
+    data: list[SmartDeviceOutput]
+
+
+class FeedDeviceOutput(SmartDeviceOutput):
+    batch_id: str | None = None
+    batch_number: int | None = None
+    position: int | None = None
+    batch_size: int | None = None
+

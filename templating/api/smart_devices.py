@@ -1,14 +1,20 @@
 """REST-домен устройств: только ORM, явные переходы состояний."""
+from dataclasses import asdict
 from datetime import datetime
 from typing import Annotated
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
+from redis.exceptions import RedisError
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from api.schemas import SmartDeviceInput, SmartDeviceOutput, EmptyInput, LikeInput, LikeOutput
-from core.current_user import CurrentUser, get_current_user, get_optional_user
+from api.schemas import (
+    EmptyInput, FeedDeviceOutput, LikeInput, LikeOutput, SmartDeviceInput, SmartDeviceOutput, SmartDevicePage,
+)
+from core.config import settings
+from core.current_user import CurrentUser, Sessions, SessionToken, get_current_user, get_optional_user
+from core.device_feed import FEED_COOKIE, current_feed_entry, feed_session
 from core.storage import MediaStorage, get_storage
 from db.session import get_db
 from models import SmartDevice, Like, User
@@ -18,6 +24,11 @@ DB = Annotated[AsyncSession, Depends(get_db)]
 Current = Annotated[CurrentUser, Depends(get_current_user)]
 OptionalCurrent = Annotated[CurrentUser, Depends(get_optional_user)]
 Storage = Annotated[MediaStorage, Depends(get_storage)]
+MeanMax = Annotated[float | None, Query(ge=0, allow_inf_nan=False)]
+Page = Annotated[int, Query(ge=1, le=2_147_483_647)]
+Limit = Annotated[int, Query(ge=1, le=100)]
+FeedId = Annotated[int | None, Query(gt=0, le=2_147_483_647)]
+BatchId = Annotated[str | None, Query(pattern=r"^[a-f0-9]{32}$")]
 
 async def reject_query(request: Request):
     if request.query_params:
@@ -67,34 +78,86 @@ async def read_smart_device(db, device_id, current, storage):
                             SmartDevice.status != "deleted"))).one()
     return serialize(row, current)
 
-@router.get("", response_model=list[SmartDeviceOutput], summary="Список опубликованных услуг",
-            description="Доступен без cookie и с неверной/истёкшей cookie. Сессия нужна только для is_owner/is_liked.")
-async def list_smart_devices(db: DB, current: OptionalCurrent, storage: Storage,
-    mean_max: Annotated[float | None, Query(ge=0, allow_inf_nan=False)] = None):
-    query = smart_devices_query(current).where(SmartDevice.status == "published")
+def catalogue_statements(current, mean_max, page, limit):
+    filters = [SmartDevice.status == "published"]
     if mean_max is not None:
-        query = query.where(SmartDevice.traffic_mean <= mean_max)
-    return [serialize(row, current) for row in (await db.execute(query.order_by(SmartDevice.id))).all()]
+        filters.append(SmartDevice.traffic_mean <= mean_max)
+    count = select(func.count()).select_from(SmartDevice).where(*filters)
+    page_ids = (select(SmartDevice.id).where(*filters).order_by(SmartDevice.id)
+                .offset((page - 1) * limit).limit(limit).subquery())
+    cards = smart_devices_query(current).join(page_ids, page_ids.c.id == SmartDevice.id).order_by(SmartDevice.id)
+    return count, cards
 
-@router.get("/feed", response_model=SmartDeviceOutput, summary="Публичная лента услуг",
-            description="Возвращает опубликованное устройство; next=true выбирает следующее с переходом к началу.")
-async def feed(db: DB, current: OptionalCurrent, storage: Storage,
-               id: Annotated[int | None, Query(gt=0)] = None, next: bool = False):
-    if next and id is None:
+
+async def read_catalogue(db, current, mean_max, page, limit):
+    count, cards = catalogue_statements(current, mean_max, page, limit)
+    total = await db.scalar(count)
+    rows = (await db.execute(cards)).all() if (page - 1) * limit < total else []
+    return SmartDevicePage(total=total, page=page, limit=limit,
+                           data=[serialize(row, current) for row in rows])
+
+
+@router.get("", response_model=SmartDevicePage, summary="Страница каталога устройств",
+            description="Фильтрует опубликованные устройства по mean_max. total — число всех совпадений. "
+                        "Страница за пределами результата возвращает пустой data.")
+async def list_smart_devices(response: Response, db: DB, current: OptionalCurrent,
+                             mean_max: MeanMax = None, page: Page = 1, limit: Limit = 10):
+    response.headers["Cache-Control"] = "no-store"
+    return await read_catalogue(db, current, mean_max, page, limit)
+
+
+async def read_feed(request, db, current, sessions, auth_token, device_id, advance, batch_id):
+    if (advance and device_id is None) or (batch_id is not None and not advance):
         raise HTTPException(404)
     query = smart_devices_query(current).where(SmartDevice.status == "published")
-    row = None
-    if id is not None:
-        row = (await db.execute(query.where(SmartDevice.id == id))).first()
-        if row is None:
+    guest_token = entry = None
+    if not advance and device_id is not None:
+        row = (await db.execute(query.where(SmartDevice.id == device_id))).first()
+    else:
+        if advance and batch_id is None and not await db.scalar(
+            select(SmartDevice.id).where(SmartDevice.status == "published", SmartDevice.id == device_id)
+        ):
             raise HTTPException(404)
-        if next:
-            row = (await db.execute(query.where(SmartDevice.id > id).order_by(SmartDevice.id).limit(1))).first()
-    if row is None:
-        row = (await db.execute(query.order_by(SmartDevice.id).limit(1))).first()
+        try:
+            key, ttl, guest_token = await feed_session(sessions, auth_token, current.id, request.cookies.get(FEED_COOKIE))
+            # Retry if the card was deleted between the visibility check and this read.
+            for _ in range(3):
+                entry = await current_feed_entry(db, sessions, key, ttl, after_id=device_id if advance else None,
+                                                 batch_id=batch_id)
+                if entry is None:
+                    return None, guest_token
+                row = (await db.execute(query.where(SmartDevice.id == entry.device_id))).first()
+                if row is not None:
+                    break
+        except RedisError as exc:
+            raise HTTPException(503) from exc
     if row is None:
         raise HTTPException(404)
-    return serialize(row, current)
+    data = serialize(row, current).model_dump()
+    if entry is not None:
+        data.update({key: value for key, value in asdict(entry).items() if key != "device_id"})
+    return FeedDeviceOutput(**data), guest_token
+
+
+def set_feed_headers(response, guest_token):
+    response.headers["Cache-Control"] = "no-store"
+    if guest_token:
+        response.set_cookie(FEED_COOKIE, guest_token, max_age=settings.SESSION_TTL_SECONDS,
+                            httponly=True, secure=settings.SESSION_COOKIE_SECURE, samesite="lax", path="/")
+
+
+@router.get("/feed", response_model=FeedDeviceOutput, summary="Сессионная лента устройств",
+            description="Без id открывает текущую карточку порции. С id открывает карточку каталога. "
+                        "next=true с id и batch переходит вперёд по списку Redis. "
+                        "После последней позиции формируется новая порция.")
+async def feed(request: Request, response: Response, db: DB, current: OptionalCurrent,
+               sessions: Sessions, token: SessionToken, id: FeedId = None, next: bool = False,
+               batch: BatchId = None):
+    device, guest_token = await read_feed(request, db, current, sessions, token, id, next, batch)
+    if device is None:
+        return Response(status_code=404, headers={"Cache-Control": "no-store"})
+    set_feed_headers(response, guest_token)
+    return device
 
 @router.get("/draft", response_model=SmartDeviceOutput, dependencies=[Depends(reject_query)], summary="Личный черновик",
             description="Требует входа. Возвращает черновик текущего пользователя или 404.")

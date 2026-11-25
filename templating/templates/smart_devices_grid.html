@@ -52,5 +52,13 @@
         <p class="empty">Нет устройств</p>
         {% endfor %}
     </div>
+    {% if last_page > 1 %}
+    {% set query = '&limit=' ~ limit ~ ('&mean_max=' ~ mean_max if mean_max is not none else '') %}
+    <nav aria-label="Страницы каталога">
+        {% if page > 1 %}<a href="?page={{ page - 1 }}{{ query }}">Назад</a>{% endif %}
+        <span>Страница {{ page }} из {{ last_page }}</span>
+        {% if page < last_page %}<a href="?page={{ page + 1 }}{{ query }}">Далее</a>{% endif %}
+    </nav>
+    {% endif %}
 </div>
 {% endblock %}

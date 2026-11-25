@@ -6,7 +6,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy import select
 from redis.exceptions import RedisError
 from starlette.concurrency import run_in_threadpool
-from api.smart_devices import DB, reject_query
+from api.smart_devices import Current, DB, reject_query
 from api.schemas import UserInput, UserOutput
 from models import User
 from core.config import settings
@@ -30,6 +30,11 @@ def verify_password(password, encoded):
         return False
 
 DUMMY_HASH = hash_password(secrets.token_urlsafe(32))
+
+@router.get("/me", response_model=UserOutput, summary="Пользователь текущей сессии")
+async def me(response: Response, db: DB, current: Current):
+    response.headers["Cache-Control"] = "no-store"
+    return await db.get(User, current.id)
 
 @router.post("", response_model=UserOutput, status_code=201, summary="Регистрация пользователя",
              description="Создаёт пользователя с scrypt-хешем пароля. Повторный логин — 403. Затем выполните вход.")

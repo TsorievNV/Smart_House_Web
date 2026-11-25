@@ -29,4 +29,5 @@ class SmartDevice(Base):
         CheckConstraint("traffic_mean >= 0 AND traffic_variance >= 0", name="ck_device_traffic"),
         Index("uq_device_creator_draft", "creator_id", unique=True,
               postgresql_where=text("status = 'draft'"), sqlite_where=text("status = 'draft'")),
+        Index("idx_smart_devices_status_traffic_mean", "status", "traffic_mean"),
     )

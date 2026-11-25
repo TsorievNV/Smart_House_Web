@@ -19,7 +19,7 @@ async def lifespan(app):
         await get_sessions().aclose()
         await engine.dispose()
 
-app = FastAPI(title="SMART TRAFFIC", version="4.0", description="ЛР4: услуги (умные устройства), регистрация и cookie-сессии Redis.", lifespan=lifespan, redirect_slashes=False, exception_handlers={
+app = FastAPI(title="SMART TRAFFIC", version="5.0", description="Каталог умных устройств и сессионная лента Redis.", lifespan=lifespan, redirect_slashes=False, exception_handlers={
     HTTPException: http_error,
     RequestValidationError: validation_error,
     Exception: server_error,
@@ -55,7 +55,8 @@ def custom_openapi():
             operation = schema["paths"][path]["get"]
             operation["security"].append({})
             operation["responses"].pop("401", None)
-            operation["responses"].pop("503", None)
+            if path == "/api/smart_devices":
+                operation["responses"].pop("503", None)
         for path in ("/api/users", "/api/users/login", "/api/users/logout"):
             schema["paths"][path]["post"].pop("security", None)
         app.openapi_schema = schema
