@@ -624,6 +624,7 @@ textarea:focus {
 .btn-apply:focus-visible { outline: 2px solid var(--text); outline-offset: 3px; }
 .btn-apply:disabled { opacity: 0.55; cursor: wait; }
 .add-page h1 { font-size: 22px; margin-bottom: 24px; }
+.add-page .draft-characteristics { color: #A4ADBA; }
 .add-page h2 { margin-bottom: 12px; }
 .add-page > p { margin-bottom: 16px; }
 

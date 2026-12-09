@@ -1,11 +1,10 @@
 {% extends "smart_devices_base.html" %}
 {% block title %}Добавление — SMART TRAFFIC{% endblock %}
 {% block content %}
-<div class="page add-page">
-<h1>Добавление устройства</h1>
+<section class="page add-page" aria-label="Добавление устройства">
 {% if device %}
 <h2>{{ device.title }}</h2><p>{{ device.description }}</p>
-<p>{{ device.model or device.type_label }} · E(X): {{ device.traffic_mean }} · D(X): {{ device.traffic_variance }}</p>
+<p class="draft-characteristics">{{ device.model or device.type_label }} · E(X): {{ device.traffic_mean }} · D(X): {{ device.traffic_variance }}</p>
 <img src="{{ media_url(device.image_key) or '/static/img/default.jpg' }}" alt="Изображение" style="max-width:100%">
 <video src="{{ media_url(device.video_key) or '/static/video/default.mp4' }}" controls style="max-width:100%"></video>
 <button class="btn-apply" data-publish="{{ device.id }}">Опубликовать</button>
@@ -24,5 +23,5 @@
 </form>
 {% endif %}
 <p id="api-message" role="status"></p>
-</div>
+</section>
 {% endblock %}

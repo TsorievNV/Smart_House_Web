@@ -1,6 +1,3 @@
--- KEYS[1]: новая сессия; KEYS[2]: предыдущая сессия (необязательно).
--- ARGV: user_id, username, TTL в секундах.
--- Все проверки выполняются до записи: ошибка не должна отзывать старую сессию.
 local ttl = tonumber(ARGV[3])
 if not ttl or ttl < 1 or ttl > 2147483647 or ttl ~= math.floor(ttl) then
     return redis.error_reply('Invalid session TTL')
